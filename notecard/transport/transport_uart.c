@@ -31,9 +31,10 @@ static void note_uart_driver_cb(const struct device *dev, void *user_data)
 
 	__ASSERT_NO_MSG(device_is_ready(dev));
 
-	if (!uart_irq_update(dev)) {
-		return;
-	}
+	/* Returns void from Zephyr 4.5 on; earlier it returned 1 or a negative
+	 * errno, never 0, so there's nothing to check.
+	 */
+	(void)uart_irq_update(dev);
 
 	if (!uart_irq_rx_ready(dev)) {
 		return;
