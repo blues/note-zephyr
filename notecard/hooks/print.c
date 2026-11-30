@@ -10,7 +10,7 @@
 
 LOG_MODULE_REGISTER(note_debug);
 
-#if defined(BLUES_NOTECARD_LOGGING)
+#if defined(CONFIG_BLUES_NOTECARD_LOGGING)
 
 size_t note_debug_print(const char *text)
 {
