@@ -17,7 +17,10 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Zephyr v3.7.0 and v4.3.0 can't configure with CMake 4 (an unquoted
+    # ${ZEPHYR_TOOLCHAIN_VARIANT} in FindZephyr-sdk.cmake, fixed in v4.4.0),
+    # and ubuntu-latest (26.04) ships CMake 4.5. 24.04 has CMake 3.31.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
