@@ -2,13 +2,17 @@
 name: HIL Tests
 
 # Hardware-in-the-loop tests. These reserve a Notestation -- a Raspberry Pi
-# with a real Swan and Notecard attached, reachable over the Blues Tailnet --
-# flash it, and assert on what the board says over its console.
+# with a real host MCU and Notecard attached, reachable over the Blues Tailnet
+# -- flash it, and assert on what the board says over its console. One job runs
+# on a Cygnet and one on a Swan.
 #
 # Runs whenever the code changes -- every PR and every push to main -- rather
-# than on a timer. The repo averages under two PRs a month and a run holds the
-# hardware for about five minutes, so contention with note-c's HIL job on the
-# same station is not a real concern. See docs/hil-testing.md.
+# than on a timer. The repo averages under two PRs a month. The Cygnet job holds
+# its station for about five minutes. The Swan job holds its station about two
+# minutes longer, because its station has no MCU debugger and each flash goes
+# through the Notecard (ODFU), which takes about 1.5 minutes. Contention with
+# note-c's HIL job on the same stations is not a real concern. See
+# docs/hil-testing.md.
 on:
   pull_request:
     branches: [main]
@@ -16,25 +20,34 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      notestation_tags:
+      board:
+        description: Which board's job to run.
+        type: choice
+        options:
+          - both
+          - cygnet
+          - swan_r5
+        default: both
+      cygnet_notestation:
         description: >
-          Space-separated tags used to pick a Notestation. Needs mcu_swan for
-          the board and mcu_debugger for the SWD probe that flashing goes
-          through.
+          Specific Notestation hostname for the Cygnet job, e.g.
+          barcelona-notestation-1. Empty picks a station by the tags
+          mcu_cygnet mcu_debugger.
         type: string
-        default: mcu_swan mcu_debugger
-      notestation:
+        default: ''
+      swan_notestation:
         description: >
-          Specific Notestation hostname, e.g. barcelona-notestation-1. Takes
-          precedence over notestation_tags when set.
+          Specific Notestation hostname for the Swan job, e.g.
+          barcelona-notestation-2. Empty picks a station by the tags mcu_swan
+          alt_odfu_capable.
         type: string
         default: ''
       console_env:
         description: >
           Which reserved device carries the Zephyr console. The builds use the
-          `notestation` snippet to put it on the Swan's native USB, because that
-          is what the Notestations wire up; the UART options are here for a
-          station that exposes lpuart1 instead.
+          `notestation` snippet to put it on the host MCU's native USB, because
+          that is what the Notestations wire up; the UART options are here for
+          a station that exposes lpuart1 instead.
         type: choice
         options:
           - NS_HOST_MCU_USB
@@ -57,7 +70,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  NOTESTATION_CLIENT_VERSION: notestation-v3.9.1
+  # v3.10.0 is the first client that can flash a host MCU through the Notecard
+  # (ODFU), which the Swan job needs.
+  NOTESTATION_CLIENT_VERSION: notestation-v3.10.1
   ZEPHYR_VERSION: ${{ inputs.zephyr_version || 'v4.4.0' }}
   CONSOLE_ENV: ${{ inputs.console_env || 'NS_HOST_MCU_USB' }}
 
@@ -76,10 +91,33 @@ jobs:
       github.actor != 'dependabot[bot]' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
+    name: hil (${{ matrix.board }})
     runs-on: ubuntu-latest
-    # A healthy run builds, reserves, flashes and tests well inside this. The
-    # cap stops a hung serial read from holding the hardware for hours.
-    timeout-minutes: 45
+    # A healthy run builds, reserves, flashes and tests well inside this, ODFU
+    # flashes included. The cap stops a hung serial read from holding the
+    # hardware for hours.
+    timeout-minutes: 60
+    strategy:
+      # A fault on one station says nothing about the other board.
+      fail-fast: false
+      matrix:
+        board: [cygnet, swan_r5]
+        include:
+          # flash_timeout is twister's --device-flash-timeout, in seconds. It
+          # covers the flash and the wait for the console to come back.
+          - board: cygnet
+            notestation_tags: mcu_cygnet mcu_debugger
+            notestation: ${{ inputs.cygnet_notestation }}
+            flash_timeout: 120
+          # This station has no MCU debugger, so the flash goes through the
+          # Notecard (ODFU) and takes minutes.
+          - board: swan_r5
+            notestation_tags: mcu_swan alt_odfu_capable
+            notestation: ${{ inputs.swan_notestation }}
+            flash_timeout: 900
+        # The `board` input of a manual run removes the other board's job.
+        exclude:
+          - board: ${{ inputs.board == 'cygnet' && 'swan_r5' || inputs.board == 'swan_r5' && 'cygnet' || 'none' }}
     defaults:
       run:
         shell: bash
@@ -107,14 +145,16 @@ jobs:
           app-path: note-zephyr
           toolchains: arm-zephyr-eabi
 
-      # twister needs these for --device-testing specifically; the Zephyr
-      # requirements installed above do not always pull them in.
+      # twister needs these for --device-testing specifically, and the HIL
+      # scripts need pyserial; the Zephyr requirements installed above do not
+      # always pull them in.
       - name: Install twister device-testing dependencies
         run: pip install tabulate pyserial
 
-      # Flashing goes over GDB, and only the SDK's arm-zephyr-eabi-gdb can talk
-      # to an ARM target. action-zephyr-setup extracts the SDK here but leaves
-      # its bin off PATH. Fail now, loudly, rather than at flash time.
+      # A station with an MCU debugger is flashed and probed over GDB, and only
+      # the SDK's arm-zephyr-eabi-gdb can talk to an ARM target.
+      # action-zephyr-setup extracts the SDK here but leaves its bin off PATH.
+      # Fail now, loudly, rather than at flash time.
       - name: Put Zephyr SDK toolchain on PATH
         run: |
           # Search rather than assume a layout: SDK 0.17 puts the toolchain at
@@ -138,13 +178,14 @@ jobs:
         run: |
           # -W (--disable-warnings-as-errors) is required, not cosmetic. The
           # notestation snippet builds the console on the legacy USB device
-          # stack -- the only one swan_r5 supports -- and Zephyr marks that
-          # stack's macros with __DEPRECATED_MACRO, a bare `#pragma GCC
-          # warning`. GCC gives those diagnostics no -W category, so they
-          # cannot be demoted individually; under twister's default -Werror
-          # Zephyr's own subsys/usb/device sources fail to compile.
+          # stack (see snippets/notestation/README.md for why), and Zephyr
+          # marks that stack's macros with __DEPRECATED_MACRO, a bare
+          # `#pragma GCC warning`. GCC gives those diagnostics no -W
+          # category, so they cannot be demoted individually; under twister's
+          # default -Werror Zephyr's own subsys/usb/device sources fail to
+          # compile.
           west twister \
-            -p swan_r5 \
+            -p ${{ matrix.board }} \
             -T note-zephyr/tests \
             --fixture notecard_i2c \
             --build-only \
@@ -156,7 +197,7 @@ jobs:
       - name: Build blinky smoke-test image
         working-directory: note-zephyr/examples/blinky
         run: |
-          west build -p -b swan_r5 . \
+          west build -p -b ${{ matrix.board }} . \
             -d "$GITHUB_WORKSPACE/blinky-build" \
             -S notestation \
             -- \
@@ -189,7 +230,7 @@ jobs:
           repositories: notestation
 
       - name: Install notestation-client
-        uses: blues/notestation-actions/install_notestation_client@v1.0.3
+        uses: blues/notestation-actions/install_notestation_client@v1.1.1
         with:
           version: ${{ env.NOTESTATION_CLIENT_VERSION }}
           token: ${{ steps.app-token.outputs.token }}
@@ -203,28 +244,22 @@ jobs:
         run: notestation-client list --all --json
 
       # Exports NS_* environment variables and releases the reservation in a
-      # post step, even if the job fails or is cancelled.
-      # v1.0.3 treats an absent interface symlink as a hard failure. That is
-      # survivable now the snippet presents the USB VID/PID the station's udev
-      # rule matches, because a healthy board is always named and so always
-      # reserves. It is not survivable if a board is ever left running firmware
-      # the station cannot name: reserve then fails *before* the flash step
-      # that would put a correct image back on, and recovery needs a human with
-      # Tailnet access. notestation-actions#2 turns that into a warning; move
-      # to the tag carrying it once it lands. Deliberately a released tag and
-      # not that PR's branch, which could be force-pushed or deleted.
+      # post step, even if the job fails or is cancelled. From v1.1.0, a
+      # missing port is a warning, not a failure. So a board left running
+      # firmware with no USB console still reserves, and the flash step puts a
+      # working image back. notestation_flash.py then waits for the console.
       - name: Reserve Notestation
-        uses: blues/notestation-actions/reserve_notestation@v1.0.3
+        uses: blues/notestation-actions/reserve_notestation@v1.1.1
         with:
-          notestation: ${{ inputs.notestation }}
-          tags: ${{ inputs.notestation == '' && (inputs.notestation_tags || 'mcu_swan mcu_debugger') || '' }}
+          notestation: ${{ matrix.notestation }}
+          tags: ${{ matrix.notestation == '' && matrix.notestation_tags || '' }}
           timeout: '600'
           token: ${{ steps.app-token.outputs.token }}
 
-      # Which NS_HOST_MCU_* device the Swan's lpuart1 lands on is Notestation
-      # wiring, not something either repo records. Resolve it here and fail
-      # immediately -- naming what *was* available -- rather than letting
-      # twister hang on a device that does not exist.
+      # Which NS_HOST_MCU_* device the host MCU's lpuart1 lands on is
+      # Notestation wiring, not something either repo records. Resolve it here
+      # and fail immediately -- naming what *was* available -- rather than
+      # letting twister hang on a device that does not exist.
       - name: Resolve console device
         run: |
           CONSOLE_PORT="${!CONSOLE_ENV}"
@@ -236,7 +271,7 @@ jobs:
               printf '  %s=%s\n' "$var" "${!var}"
             done
             echo "Re-run with console_env set to whichever of those is wired" \
-                 "to the Swan's lpuart1."
+                 "to the host MCU's lpuart1."
             exit 1
           fi
           echo "Using $CONSOLE_ENV -> $CONSOLE_PORT"
@@ -258,13 +293,18 @@ jobs:
       # Stage one: a known-good example. If this fails, the problem is the
       # reserve/flash/console chain rather than anything in the test suite.
       - name: Smoke test blinky on hardware
+        # An ODFU flash takes minutes. This cap stops a hung one.
+        timeout-minutes: 20
         run: |
           # Same flash path twister uses, so a flashing problem shows up here
-          # rather than being discovered again one stage later.
-          # Re-enumeration was measured at 1.0s and 4.5s on this station, so
-          # 60s is ample. It is a backstop against a genuinely dead console,
-          # not a tuning knob -- waiting longer only delays a failure that has
-          # already happened.
+          # rather than being discovered again one stage later. The script
+          # flashes over GDB when the reservation has an MCU debugger, and
+          # through the Notecard (ODFU) when it does not. It then discards the
+          # old firmware's console output, so console_expect.py reads only
+          # what this image prints.
+          # Re-enumeration was measured at 1.0s and 4.5s, so 60s is ample. It
+          # is a backstop against a genuinely dead console, not a tuning knob
+          # -- waiting longer only delays a failure that has already happened.
           python note-zephyr/scripts/hil/notestation_flash.py \
             --build-dir "$GITHUB_WORKSPACE/blinky-build" \
             --wait-timeout 60
@@ -280,7 +320,8 @@ jobs:
       # reports the failure to a console that is itself the USB device that
       # failed. Read the peripheral registers over SWD instead, which needs no
       # firmware change and only the gdb_port the reservation already exposes.
-      # Leaves the core running, so it does not wedge the station.
+      # Leaves the core running, so it does not wedge the station. On a station
+      # with no MCU debugger, the script says so and skips.
       - name: Diagnose USB on failure
         # Needs a reservation to reach the gdb_port. Without that guard a
         # failure *before* reserving reports a confusing missing-reservation.json
@@ -288,6 +329,7 @@ jobs:
         if: failure() && env.NS_RESERVATION_DIR != ''
         run: |
           python note-zephyr/scripts/hil/usb_probe.py \
+            --board ${{ matrix.board }} \
             --reservation-dir "$NS_RESERVATION_DIR" \
             --elf "$GITHUB_WORKSPACE/blinky-build/zephyr/zephyr.elf"
 
@@ -297,11 +339,20 @@ jobs:
       # --flash-before is required because the console is USB CDC ACM: the port
       # is torn down while the board is flashed, so twister must not be holding
       # it open across the flash. The flash script does not return until the
-      # device is back, since twister's serial open has no retry.
+      # device is back and the old firmware's output is discarded.
+      #
+      # Twister reads the console through console_relay.py
+      # (--device-serial-pty), not --device-serial. With --device-serial,
+      # twister first waits 20% of --device-flash-timeout for the port to show
+      # in comports(), which a Notestation pty never does. For the Swan's ODFU
+      # flash timeout, that wait would outlast the 20 s boot delay.
       - name: Run HIL test suite
+        # Twister's --device-flash-timeout stops a hung flash. This cap stops
+        # anything else that hangs.
+        timeout-minutes: 30
         run: |
           west twister \
-            -p swan_r5 \
+            -p ${{ matrix.board }} \
             -T note-zephyr/tests \
             --fixture notecard_i2c \
             --test-only \
@@ -309,8 +360,8 @@ jobs:
             -O twister-out \
             -W \
             --device-testing \
-            --device-serial "$CONSOLE_PORT" \
-            --device-serial-baud 115200 \
+            --device-serial-pty "$GITHUB_WORKSPACE/note-zephyr/scripts/hil/console_relay.py,--port,$CONSOLE_PORT" \
+            --device-flash-timeout ${{ matrix.flash_timeout }} \
             --flash-before \
             --flash-command "$GITHUB_WORKSPACE/note-zephyr/scripts/hil/notestation_flash.py" \
             --inline-logs
@@ -320,14 +371,14 @@ jobs:
         if: success() || failure()
         with:
           report_paths: twister-out/twister.xml
-          check_name: Notecard HIL Tests
+          check_name: Notecard HIL Tests (${{ matrix.board }})
           require_tests: true
 
       - name: Upload logs
         uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: hil-logs
+          name: hil-logs-${{ matrix.board }}
           path: |
             blinky-console.log
             twister-out/twister.xml

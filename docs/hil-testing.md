@@ -3,16 +3,24 @@
 `note-zephyr` is a Notecard driver, so most of what can go wrong in it goes
 wrong against real hardware: I2C framing, transport timeouts, response parsing.
 The build-only workflow catches none of that. The [HIL Tests][workflow]
-workflow runs the module against a real Swan and a real Notecard on a
-[Notestation][notestation] — a Raspberry Pi that tunnels a physical Notecard
-workstation over the Blues Tailnet.
+workflow runs the module against a real Notecard on two
+[Notestations][notestation], one with a Cygnet and one with a Swan. A
+Notestation is a Raspberry Pi that tunnels a physical Notecard workstation over
+the Blues Tailnet.
 
 [workflow]: ../.github/workflows/hil-tests.yml
 [notestation]: https://github.com/blues/notestation
 
 ## What runs
 
-Two stages, in order, because they fail differently:
+The workflow runs one job for each board. Each job picks its station by tags:
+
+| Board | Station tags | Station now | How the job flashes |
+|---|---|---|---|
+| `cygnet` | `mcu_cygnet mcu_debugger` | `barcelona-notestation-1`: Cygnet in a Notecarrier-F v1.5, NOTE-WBEXW | Over GDB, through the MCU debug probe. Seconds. |
+| `swan_r5` | `mcu_swan alt_odfu_capable` | `barcelona-notestation-2`: Swan in a Notecarrier-F v1.3, NOTE-MBGLW | Through the Notecard (ODFU), because the station has no MCU debug probe. About 1 to 1.5 minutes for each flash. |
+
+Each job runs two stages, in order, because they fail differently:
 
 1. **blinky smoke test.** Flashes `examples/blinky` with the I2C overlay and
    waits for `Entering main loop...` on the console. blinky only reaches that
@@ -51,51 +59,82 @@ Inputs:
 
 | Input | Default | Notes |
 |---|---|---|
-| `notestation_tags` | `mcu_swan mcu_debugger` | Both tags matter. `mcu_swan` says a Swan is present; `mcu_debugger` says there is an SWD probe on it, which is what flashing goes through. |
-| `notestation` | *(empty)* | A specific hostname, e.g. `barcelona-notestation-1`. Overrides the tags. |
+| `board` | `both` | `cygnet` or `swan_r5` runs only that board's job. |
+| `cygnet_notestation` | *(empty)* | A specific hostname for the Cygnet job, e.g. `barcelona-notestation-1`. Overrides the tags `mcu_cygnet mcu_debugger`. |
+| `swan_notestation` | *(empty)* | A specific hostname for the Swan job, e.g. `barcelona-notestation-2`. Overrides the tags `mcu_swan alt_odfu_capable`. |
 | `console_env` | `NS_HOST_MCU_USB` | Which reserved device carries the Zephyr console — see below. |
 | `zephyr_version` | `v4.4.0` | Pinned rather than tracking `main`, so a HIL failure means a note-zephyr regression rather than Zephyr drift. |
 
 ## The console device
 
-`swan_r5.dts` puts both `zephyr,console` and `zephyr,shell-uart` on `lpuart1`,
-a hardware UART on the Feather header. That would be the nicer console to use —
-it survives a reset and never re-enumerates — but **the Notestations do not wire
-it**. `barcelona-notestation-1` exposes only `host_mcu_usb` and `notecard_usb`;
-both `NS_HOST_MCU_UART0` and `NS_HOST_MCU_UART1` are empty. `note-c`'s HIL
-workflow uses `host_mcu_usb` on the same station for the same reason.
+`cygnet.dts` and `swan_r5.dts` put both `zephyr,console` and
+`zephyr,shell-uart` on `lpuart1`, a hardware UART on the Feather header. That
+would be the nicer console to use — it survives a reset and never
+re-enumerates — but **the Notestations do not wire it**.
+`barcelona-notestation-1` exposes only `host_mcu_usb` and `notecard_usb`, and
+`barcelona-notestation-2` adds only `notecard_aux_uart`. On both,
+`NS_HOST_MCU_UART0` and `NS_HOST_MCU_UART1` are empty. `note-c`'s HIL workflow
+uses `host_mcu_usb` for the same reason.
 
 So both HIL builds apply this repo's [`notestation`](../snippets/notestation)
-snippet, which moves the console onto the Swan's native USB —
+snippet, which moves the console onto the host MCU's native USB —
 `required_snippets` in `testcase.yaml` for the suite, `-S notestation` for the
 blinky build. It is provided by the module via `snippet_root` in
 `zephyr/module.yml`, so it resolves by name in any west workspace that includes
 note-zephyr, with no path arguments. It brings in the USB device stack and
-initialises CDC ACM at boot, so no application code changes.
+initialises CDC ACM at boot, so no application code changes. `cygnet.dts`
+leaves the Cygnet's USB peripheral off, so the snippet's
+`boards/cygnet.overlay` turns it on, with HSI48 as its 48 MHz clock.
+`swan_r5.dts` turns the Swan's USB controller on already.
 
-It deliberately uses the *legacy* `CONFIG_USB_DEVICE_STACK`. `swan_r5.yaml` at
-`v4.4.0` declares `usb_device` but not `usbd`, so the board claims support for
-that stack and not `USB_DEVICE_STACK_NEXT`, which has no STM32L4 coverage
-upstream. A new-stack build links cleanly and then never enumerates, and since
-the console *is* the USB device that failed, the board says nothing about why —
-it presents to CI as a Notestation fault. See
+It deliberately uses the *legacy* `CONFIG_USB_DEVICE_STACK`. On the Swan, a
+new-stack build links cleanly and then never enumerates, and since the console
+*is* the USB device that failed, the board says nothing about why — it presents
+to CI as a Notestation fault. `cygnet.yaml` at `v4.4.0` declares neither stack;
+the legacy `usb_dc_stm32` driver runs the Cygnet's USB FS device peripheral,
+and this workflow tests that on hardware. See
 [the snippet's README](../snippets/notestation/README.md).
 
-That buys a working console at the cost of a soft-USB device, which needs three
+That buys a working console at the cost of a soft-USB device, which needs these
 things to be true:
 
 - **`--flash-before`.** Twister's default is to open the serial port *before*
   flashing, which is right for a hardware UART but wrong here: flashing tears
   the USB endpoint down underneath an open handle. This is the flicker class
   `note-c`'s workflow documents at length.
-- **The flash script waits for the device to return.** Twister opens the port
-  with a single un-retried `serial.Serial()` straight after the flash command
-  exits, so `notestation_flash.py` polls until the reservation's symlink is back
-  *and* can be opened. Existence alone is not enough — the symlink can reappear
-  before the endpoint accepts an open.
-- **`CONFIG_BOOT_DELAY=3000`**, set by the snippet. Otherwise the board can
+- **The flash script waits for the device to return.** The reader opens the
+  port straight after the flash command exits, so `notestation_flash.py` polls
+  until the reservation's symlink is back *and* can be opened. Existence alone
+  is not enough — the symlink can reappear before the endpoint accepts an open.
+- **The flash script discards the old firmware's output.** See
+  [Old output on the console](#old-output-on-the-console).
+- **`CONFIG_BOOT_DELAY=20000`**, set by the snippet. Otherwise the board can
   emit the ztest banner into a port nobody is reading yet, and twister waits
   for output that has already gone.
+- **Twister reads through `scripts/hil/console_relay.py`**, passed to
+  `--device-serial-pty`, not through `--device-serial`. With `--device-serial`,
+  twister's `--flash-before` path first waits for the port to show in
+  pyserial's `list_ports.comports()`. That never lists a Notestation pty, so
+  the wait always runs to its cap of `max(10, 0.2 * --device-flash-timeout)`
+  seconds. The Swan job's ODFU flash needs a flash timeout of 900 s, so that
+  cap is 180 s, far past the boot delay. Twister starts the relay as soon as the
+  flash command returns.
+
+### Old output on the console
+
+The reservation's console is a pty that `notestation-client` keeps open for the
+whole reservation. Output that nobody reads stays in the tunnel, also across a
+flash. pyserial clears the local pty when it opens the port, but output that is
+still on its way from the station can arrive after that, and a reader that does
+not clear the port gets all of it. Without care, the smoke test could match an
+old blinky's `Entering main loop...`, or twister could parse an earlier run's
+ztest summary, and pass on a board that never ran the new image.
+
+So `notestation_flash.py` resets the MCU after each flash, and after the port
+comes back, it reads and discards what is there until the port is quiet for
+1 s (5 s at most). The new image is then still in its 20 s boot delay, so all
+that this discards is old output. The script prints each discarded line with an
+`[old]` prefix, which shows what the board ran before.
 
 If the selected device is empty on the reserved Notestation, the workflow fails
 immediately and prints every `NS_*` device the reservation *did* expose, so a
@@ -110,20 +149,23 @@ becomes unnecessary.
 
 ## Running the suite locally
 
-You need Tailnet access and `notestation-client` v3.9.0 or later on `PATH`.
+You need Tailnet access, `pyserial`, and `notestation-client` on `PATH`:
+v3.9.0 or later for the Cygnet, and v3.10.0 or later for the Swan's ODFU flash.
+The commands below are for the Cygnet. For the Swan, use `-p swan_r5`, the tags
+`mcu_swan,alt_odfu_capable`, and `--device-flash-timeout 900`.
 
 ```bash
 # Reserve. --detach returns at the grant, and a background process holds the
 # reservation until the release.
-RESV_DIR=$(notestation-client reserve --tags mcu_swan,mcu_debugger --detach --json \
+RESV_DIR=$(notestation-client reserve --tags mcu_cygnet,mcu_debugger --detach --json \
   | jq -r .reservation_dir)
 
 # Build, then run against the hardware. Run these from the west topdir, not
-# from the note-zephyr directory, and adjust -T to match.
+# from the note-zephyr directory, and adjust -T and the script paths to match.
 # -W is required: the notestation snippet uses the legacy USB device stack,
 # whose deprecated macros cannot be demoted below -Werror. See
 # snippets/notestation/README.md.
-west twister -p swan_r5 -T tests \
+west twister -p cygnet -T tests \
   --fixture notecard_i2c --build-only -W -O twister-out
 
 export NS_HOSTNAME=$(jq -r .hostname "$RESV_DIR/reservation.json")
@@ -133,11 +175,11 @@ export CONSOLE_PORT="$RESV_DIR/host_mcu_usb"
 # resulting Kconfig, and a mismatch in CONFIG_COMPILER_WARNINGS_AS_ERRORS makes
 # cmake reconfigure and rebuild -- which --test-only should never do, and which
 # eats the test's time budget before the board is ever flashed.
-west twister -p swan_r5 -T tests \
+west twister -p cygnet -T tests \
   --fixture notecard_i2c --test-only --no-clean -W -O twister-out \
   --device-testing \
-  --device-serial "$CONSOLE_PORT" \
-  --device-serial-baud 115200 \
+  --device-serial-pty "$PWD/scripts/hil/console_relay.py,--port,$CONSOLE_PORT" \
+  --device-flash-timeout 120 \
   --flash-before \
   --flash-command "$PWD/scripts/hil/notestation_flash.py"
 
@@ -150,17 +192,30 @@ without the flag is a useful compile check on its own.
 
 ## How the pieces fit
 
-Twister cannot flash a board it cannot see, and the Swan is on the far end of a
-Tailnet tunnel. Two hooks bridge that:
+Twister cannot flash a board it cannot see, and the board is on the far end of
+a Tailnet tunnel. Two hooks bridge that:
 
 - **`scripts/hil/notestation_flash.py`** is passed to twister's
-  `--flash-command`. Twister calls it with `--build-dir`, and it flashes
-  `<build-dir>/zephyr/zephyr.elf` over GDB to the OpenOCD instance the
-  Notestation runs for the reservation, on the `gdb_port` it finds in
-  `reservation.json`.
+  `--flash-command`. Twister calls it with `--build-dir`. The script picks the
+  flash path from `reservation.json`:
+  - With a `host_mcu` debug server (the Cygnet station), it flashes
+    `<build-dir>/zephyr/zephyr.elf` over GDB to the OpenOCD instance the
+    Notestation runs for the reservation, on the `gdb_port` it finds in
+    `reservation.json`. Then it resets the MCU over OpenOCD's telnet port.
+  - With no MCU debugger (the Swan station), it runs `notestation-client flash`
+    with `<build-dir>/zephyr/zephyr.bin`. The client sends the image through
+    the Notecard, which programs the MCU over the Notecarrier's ALT DFU wiring
+    (ODFU). This needs `notestation-client` v3.10.0 or later, and only the
+    reservation's Notecard port. Then the script resets the MCU with
+    `notestation-client reset --host-mcu`, so that the boot delay starts at a
+    time the script knows.
 
-  It deliberately does **not** use `notestation-client flash`. That command
-  syncs the ELF to the Notestation over SSH first:
+  Both paths then wait for the console and discard old output (see
+  [The console device](#the-console-device)).
+
+  On the debugger path, the script deliberately does **not** use
+  `notestation-client flash`. For a host MCU ELF, that command syncs the ELF to
+  the Notestation over SSH first:
 
   ```
   ssh to barcelona-notestation-1: handshake failed: unable to authenticate
@@ -176,8 +231,9 @@ Tailnet tunnel. Two hooks bridge that:
   usual SDK install roots. The script requires GDB to report `Transfer rate`
   before calling the flash a success, because GDB can exit 0 having written
   nothing.
-- **`--device-serial`** points at the reservation's PTY symlink, with
-  `--flash-before` so twister is not holding it open across the flash. See
+- **`--device-serial-pty`** runs `scripts/hil/console_relay.py`, which copies
+  the reservation's PTY symlink to twister, with `--flash-before` so nothing
+  holds the port open across the flash. See
   [The console device](#the-console-device) for why that combination is
   required.
 
@@ -198,14 +254,15 @@ A Notestation names its serial devices with a udev rule that matches on USB
 **VID/PID**, and the server then opens the resulting node by name:
 
 ```
-SUBSYSTEM=="tty", ATTRS{idVendor}=="30a4", ATTRS{idProduct}=="0002", \
+SUBSYSTEM=="tty", ATTRS{idVendor}=="30a4", ATTRS{idProduct}=="0003", \
   MODE="0666", SYMLINK+="<hostname>_mcu_usb"
 ```
 
-The [notestation repo's `ADMIN.md`][admin] maps `mcu_usb` on a Swan to
-`0483:5740` (ST's Virtual COM Port, what the STM32duino firmware `note-c` uses
-presents) and `30a4:0002` (Blues' own). Zephyr defaults to `2fe3:0100`, which
-matches neither.
+The [notestation repo's `ADMIN.md`][admin] maps `mcu_usb` on a Cygnet to
+`30a4:0003`, and also to `30a4:0004` on a station with no Starnote (`0004` is
+the Starnote's PID). On a Swan it maps `mcu_usb` to `0483:5740` (ST's Virtual
+COM Port) and `30a4:0002`. Zephyr defaults to `2fe3:0100`, which matches none
+of them.
 
 [admin]: https://github.com/blues/notestation/blob/main/notestation/ADMIN.md
 
@@ -218,12 +275,10 @@ back. From CI it looks exactly like a Notestation fault, and a fresh
 reservation *does* have the symlink -- because until we flash, the board is
 still running whatever firmware was on it before, whose VID/PID does match.
 
-So the [`notestation`](../snippets/notestation) snippet sets:
-
-```
-CONFIG_USB_DEVICE_VID=0x30A4
-CONFIG_USB_DEVICE_PID=0x0002
-```
+So the [`notestation`](../snippets/notestation) snippet sets
+`CONFIG_USB_DEVICE_VID=0x30A4`, and its `boards/cygnet.conf` sets
+`CONFIG_USB_DEVICE_PID=0x0003`, which works with or without a Starnote.
+`boards/swan_r5.conf` sets `0x0002` for a Swan.
 
 If a station is provisioned for a different MCU, check that map before assuming
 these values are right.
@@ -232,18 +287,27 @@ these values are right.
 
 Because the console is the USB device under test, a board that cannot bring up
 USB also cannot say why — `usb_dc_stm32` logs the failure to a console that
-does not exist. `scripts/hil/usb_probe.py` reaches around that, reading
-`PWR_CR2.USV`, the HSI48 state, `CLK48SEL`, `GCCFG.PWRDWN` and `DCTL.SDIS`
-directly over the `gdb_port` the reservation already exposes. It needs no
-firmware change, so it observes the real configuration, and it always resets
-the core back to running afterwards. The workflow runs it automatically when
-the smoke test fails.
+does not exist. `scripts/hil/usb_probe.py --board <board>` reaches around that.
+It reads the USB and clock registers directly over the `gdb_port` the
+reservation already exposes:
+
+- On a Cygnet: `PWR_CR2.USV`, the USB and CRS clock enables, the HSI48 state,
+  `CLK48SEL`, `USB_CNTR.PDWN`, `USB_BCDR.DPPU` (the D+ pull-up) and the
+  host-assigned address in `USB_DADDR`.
+- On a Swan: `PWR_CR2.USV`, the HSI48 state, `CLK48SEL`, and the OTG
+  transceiver power, soft-disconnect and status registers.
+
+It needs no firmware change, so it observes the real configuration, and it
+always resets the core back to running afterwards. The workflow runs it
+automatically when the smoke test fails. On a station with no MCU debugger,
+such as the Swan station, nothing can read the registers, so the script says so
+and exits 0.
 
 ## Recovering a halted board
 
 A board left halted by a debugger presents no USB device at all, since the
-Swan's USB console only exists while the core is running. The Notestation then
-drops the `host_mcu_usb` symlink, and `reserve_notestation` **fails for
+host MCU's USB console only exists while the core is running. The Notestation
+then drops the `host_mcu_usb` symlink, and `reserve_notestation` **fails for
 everyone** — it waits 30s for that symlink and gives up:
 
 ```
@@ -273,8 +337,11 @@ notestation-client reset --host-mcu --notestation barcelona-notestation-1
 notestation-client release --notestation barcelona-notestation-1
 ```
 
-`scripts/hil/notestation_flash.py --reset-only` does the same thing over
-OpenOCD's telnet port, given a reservation directory.
+The client resets the MCU through a GPIO on its reset pin when the station has
+one, as the Swan station does, and over OpenOCD otherwise.
+`scripts/hil/notestation_flash.py --reset-only` resets the MCU too, given a
+reservation directory: over OpenOCD's telnet port when the reservation has an
+MCU debugger, and with `notestation-client reset --host-mcu` when it does not.
 
 To stop it happening in the first place, the flash script resets the target
 over OpenOCD's telnet interface *after* GDB has detached, rather than relying
@@ -291,9 +358,10 @@ and leaving it halted is what causes the above.
 | `push` to `main` | Every merge, including Dependabot bumps the PR trigger skips |
 
 Running on every PR is affordable here: the repo averages under two PRs a
-month, and a run holds the Notestation for roughly five minutes. The
-`concurrency` group cancels a PR's own in-flight run when it is pushed to, so
-only distinct PRs ever queue.
+month. The Cygnet job holds its Notestation for roughly five minutes. The Swan
+job holds its Notestation about two minutes longer, because each of its two
+flashes goes through the Notecard. The `concurrency` group cancels a PR's own
+in-flight run when it is pushed to, so only distinct PRs ever queue.
 
 ### Dependabot
 

@@ -20,8 +20,8 @@ The draw back of this workflow is that there are limitations for features that a
 
 Unit-style coverage of a Notecard driver only goes so far — I2C framing,
 transport timeouts and response parsing all fail against real hardware or not
-at all. `tests/notecard` is a [ztest][ztest] suite that runs on a real Swan
-with a real Notecard attached, driven in CI by the
+at all. `tests/notecard` is a [ztest][ztest] suite that runs on a real Cygnet
+and a real Swan, each with a real Notecard attached, driven in CI by the
 [HIL Tests](../.github/workflows/hil-tests.yml) workflow. See
 [Hardware-in-the-Loop Testing](./hil-testing.md) for how it works and how to
 run it yourself.
