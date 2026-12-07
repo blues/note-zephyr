@@ -72,6 +72,29 @@ CONFIG_BLUES_NOTECARD_LOGGING=y
 
 > **Note:** The `CONFIG_NEWLIB_LIBC` option is required by `note-c` and must be enabled in your `prj.conf` along with the `CONFIG_BLUES_NOTECARD` option.
 
+## Using with AI coding agents
+
+[AGENTS.md](AGENTS.md) tells AI coding agents how to use this library: setup,
+the common requests, and mistakes to avoid. Agents don't read a dependency's
+instruction files on their own, so add this line to your project's `AGENTS.md`:
+
+    Before writing code that uses Notecard, follow @../modules/note-zephyr/AGENTS.md
+
+`west update` clones the module to the `path` in your west manifest, relative to
+the workspace folder (the one that holds `.west/`). The line above assumes the
+manifest above (`modules/note-zephyr`) and an application that is a direct child
+of the workspace folder; adjust it otherwise. `west list -f "{abspath}" note-zephyr`
+prints the module's path. If the module is outside the folder you start your
+assistant in, Claude Code asks once before loading the file.
+
+Claude Code loads the file when the session starts. Codex, Cursor and GitHub
+Copilot see the line as an instruction to read the file. If your project also
+has a `CLAUDE.md`, Claude Code reads it instead of `AGENTS.md`, so make sure it
+contains the line `@AGENTS.md`.
+
+For Notecard API docs and request validation, also connect the
+[Blues Expert MCP](https://dev.blues.io/tools-and-sdks/generative-ai-tools/blues-expert-mcp/).
+
 ## Thread Safety
 
 The component automatically provides thread-safe access to the Notecard in multi-threaded Zephyr applications.
