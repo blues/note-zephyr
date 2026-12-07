@@ -1,0 +1,23 @@
+/*
+ * Copyright (c) 2026 Blues Inc.
+ * SPDX-License-Identifier: MIT
+ *
+ * cygnet.dts leaves the USB peripheral off and gives it no zephyr_udc0 label.
+ * The board PLL makes no 48 MHz clock, so USB runs from HSI48, the default
+ * clock source of the usb node in stm32l432.dtsi. Zephyr does not turn on the
+ * CRS for STM32L4, so HSI48 runs on its factory trim, as on the Swan.
+ */
+
+&clk_hsi48 {
+	status = "okay";
+};
+
+zephyr_udc0: &usb {
+	pinctrl-0 = <&usb_dm_pa11 &usb_dp_pa12>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	notestation_cdc_acm_uart: notestation_cdc_acm_uart {
+		compatible = "zephyr,cdc-acm-uart";
+	};
+};

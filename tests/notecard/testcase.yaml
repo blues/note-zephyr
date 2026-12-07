@@ -1,14 +1,14 @@
 tests:
   blues.notecard.hil:
-    # Requires a Swan with a Notecard on the Feather I2C bus, i.e. a Swan
-    # seated on a Notecarrier-F. See docs/hil-testing.md.
+    # Requires a Cygnet or a Swan with a Notecard on the Feather I2C bus, i.e.
+    # the board seated on a Notecarrier-F. See docs/hil-testing.md.
     tags:
       - notecard
       - hil
-    # The Notestations wire the Swan's native USB, not its lpuart1 pins, so the
-    # board's default console is not reachable from CI. This snippet, provided
-    # by this module, moves the console onto USB CDC ACM -- the device the
-    # reservation exposes as NS_HOST_MCU_USB. See snippets/notestation.
+    # The Notestations wire the host MCU's native USB, not its lpuart1 pins, so
+    # the board's default console is not reachable from CI. This snippet,
+    # provided by this module, moves the console onto USB CDC ACM -- the device
+    # the reservation exposes as NS_HOST_MCU_USB. See snippets/notestation.
     required_snippets:
       - notestation
     harness: ztest
@@ -19,6 +19,7 @@ tests:
       # unless `--fixture notecard_i2c` says the hardware is present.
       fixture: notecard_i2c
     platform_allow:
+      - cygnet
       - swan_r5
     # A full pass is a handful of Notecard transactions. The cap stops a hung
     # transport from sitting here for minutes.

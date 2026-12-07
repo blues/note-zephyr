@@ -2,3 +2,17 @@ name: notestation
 append:
   EXTRA_CONF_FILE: notestation.conf
   EXTRA_DTC_OVERLAY_FILE: notestation.overlay
+# Zephyr applies these after the common files above, and matches each key
+# against the fully qualified board name. Each board file adds the CDC ACM
+# node to that board's USB controller and sets the USB PID that the
+# Notestation expects for that MCU. A board with no entry here fails the build
+# with an undefined notestation_cdc_acm_uart label.
+boards:
+  cygnet/stm32l433xx:
+    append:
+      EXTRA_CONF_FILE: boards/cygnet.conf
+      EXTRA_DTC_OVERLAY_FILE: boards/cygnet.overlay
+  swan_r5/stm32l4r5xx:
+    append:
+      EXTRA_CONF_FILE: boards/swan_r5.conf
+      EXTRA_DTC_OVERLAY_FILE: boards/swan_r5.overlay

@@ -8,12 +8,12 @@
 /*
  * Hardware-in-the-loop tests for the note-zephyr transport layer.
  *
- * These run on a real Swan with a real Notecard attached, so they deliberately
- * avoid anything that depends on cellular or Notehub connectivity: a test that
- * waits for a sync would be flaky in CI for reasons that have nothing to do
- * with this module. Everything here talks to the Notecard over the local
- * transport (I2C or UART, whichever the devicetree selects) and asserts on the
- * response it gets back.
+ * These run on a real Cygnet or Swan with a real Notecard attached, so they
+ * deliberately avoid anything that depends on cellular or Notehub
+ * connectivity: a test that waits for a sync would be flaky in CI for reasons
+ * that have nothing to do with this module. Everything here talks to the
+ * Notecard over the local transport (I2C or UART, whichever the devicetree
+ * selects) and asserts on the response it gets back.
  */
 
 #include <string.h>

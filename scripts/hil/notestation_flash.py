@@ -4,16 +4,24 @@
 Twister calls this through its ``--flash-command`` hook, which passes
 ``--build-dir <dir>`` and, when a hardware map is in use, ``--board-id <id>``.
 We ignore the board id: the Notestation reservation already identifies the
-hardware, and with ``--device-serial`` (rather than a hardware map) twister has
-no id to pass anyway.
+hardware, and with ``--device-serial-pty`` (rather than a hardware map) twister
+has no id to pass anyway.
 
-Flashing goes over GDB to the OpenOCD instance the Notestation runs for the
-reservation, reached on the ``gdb_port`` from ``reservation.json``. This is
-deliberately *not* ``notestation-client flash``: that syncs the ELF to the
-Notestation over SSH first, which needs an SSH credential a CI runner does not
-have. Talking to the GDB port needs nothing beyond the Tailnet connection the
-reservation already required. It is the same approach note-c's HIL workflow
-takes.
+The flash path depends on what ``reservation.json`` offers:
+
+- **A ``host_mcu`` debug server** (station tag ``mcu_debugger``). Load
+  ``zephyr.elf`` over GDB to the OpenOCD instance on the station, at the
+  ``gdb_port`` from ``reservation.json``. ``notestation-client flash`` would
+  copy the ELF to the station over SSH first, and a CI runner has no SSH
+  credential. note-c's HIL workflow flashes the same way.
+- **No MCU debugger.** Run ``notestation-client flash`` with ``zephyr.bin``.
+  The client sends the image through the Notecard, which programs the MCU over
+  the Notecarrier's ALT DFU wiring (ODFU, station tag ``alt_odfu_capable``).
+  This path uses only the reservation's Notecard port, so it needs no SSH. It
+  takes minutes, not seconds, and needs notestation-client v3.10.0 or later.
+
+Either path then resets the MCU, waits for its USB console to come back, and
+discards the old firmware's output that the console tunnel kept.
 """
 
 from __future__ import annotations
@@ -21,16 +29,38 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 # Printed by GDB after a successful `load`. Its absence means nothing was
 # written, even when GDB itself exits cleanly.
 LOAD_SUCCESS_MARKER = "Transfer rate"
+
+# On barcelona-notestation-2, ODFU moved a 730 KB image in about 9 minutes, and
+# the 72 KB blinky image in 90 s. The HIL images are under 100 KB, so this is a
+# wide margin.
+DEFAULT_ODFU_TIMEOUT = 900.0
+
+# Limits for drain_stale_output(). After a reset, the image prints only its
+# "delaying boot" line until the 20 s CONFIG_BOOT_DELAY that the notestation
+# snippet sets has passed. Port re-enumeration (up to 4.5 s measured) plus
+# DRAIN_LIMIT must stay well under that delay, or the drain would discard the
+# new image's real output.
+DRAIN_QUIET = 1.0
+DRAIN_LIMIT = 5.0
+
+
+class Reservation(NamedTuple):
+    hostname: str
+    # None when the station has no MCU debug probe.
+    gdb_port: int | None
+    telnet_port: int
 
 
 def find_gdb() -> str | None:
@@ -95,8 +125,8 @@ def find_gdb() -> str | None:
     return None
 
 
-def read_debug_server(reservation_dir: str) -> tuple[str, int, int]:
-    """Return (hostname, gdb_port, telnet_port) for the host MCU debug server."""
+def read_reservation(reservation_dir: str) -> Reservation:
+    """Return the station hostname and its host MCU debug server ports."""
     path = Path(reservation_dir) / "reservation.json"
     with path.open(encoding="utf-8") as handle:
         reservation = json.load(handle)
@@ -110,12 +140,10 @@ def read_debug_server(reservation_dir: str) -> tuple[str, int, int]:
             gdb_port = server.get("gdb_port")
             if not gdb_port:
                 raise ValueError(f"{path} host_mcu debug server has no 'gdb_port'")
-            return hostname, int(gdb_port), int(server.get("telnet_port") or 0)
+            telnet_port = int(server.get("telnet_port") or 0)
+            return Reservation(hostname, int(gdb_port), telnet_port)
 
-    raise ValueError(
-        f"{path} exposes no host_mcu debug server -- the reservation needs a "
-        "Notestation with an MCU debug probe (tag mcu_debugger)"
-    )
+    return Reservation(hostname, None, 0)
 
 
 def openocd_reset_run(hostname: str, telnet_port: int, timeout: float = 30.0) -> bool:
@@ -172,7 +200,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--build-dir",
-        help="Build directory; the image is at <build-dir>/zephyr/zephyr.elf.",
+        help="Build directory. The image is <build-dir>/zephyr/zephyr.elf for "
+        "a GDB flash, and <build-dir>/zephyr/zephyr.bin for an ODFU flash.",
+    )
+    parser.add_argument(
+        "--odfu-timeout",
+        type=float,
+        default=DEFAULT_ODFU_TIMEOUT,
+        help="Seconds to allow `notestation-client flash` on a station with "
+        "no MCU debugger.",
     )
     parser.add_argument(
         "--board-id",
@@ -193,8 +229,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--wait-for-port",
         default=os.environ.get("CONSOLE_PORT", ""),
-        help="Console device to wait for after flashing. Defaults to "
-        "CONSOLE_PORT. Set empty to skip waiting.",
+        help="Console device to wait for, and to clear of old output, after "
+        "the reset. Defaults to CONSOLE_PORT. Set empty to skip both.",
     )
     parser.add_argument(
         "--wait-timeout",
@@ -210,10 +246,10 @@ def wait_for_port(path: str, timeout: float) -> bool:
 
     The console is USB CDC ACM, so flashing takes the device down and the
     reservation's symlink only returns once the host MCU has re-enumerated.
-    Twister opens the port with a single, un-retried ``serial.Serial()``
-    immediately after this script exits, so returning early fails the run
-    outright with "Serial Device Error". Existence alone is not enough -- the
-    symlink can be back before the endpoint accepts an open.
+    The next reader (``console_expect.py`` or ``console_relay.py``) opens the
+    port right after this script exits, so returning early can fail the run
+    with "Serial Device Error". Existence alone is not enough -- the symlink
+    can be back before the endpoint accepts an open.
     """
     deadline = time.monotonic() + timeout
     last_error: OSError | None = None
@@ -257,6 +293,80 @@ def wait_for_port(path: str, timeout: float) -> bool:
         print(f"  (could not list: {exc})", file=sys.stderr)
 
     return False
+
+
+def drain_stale_output(path: str) -> bool:
+    """Read and discard the old firmware's output that the console kept.
+
+    The reservation's console is a pty that the client keeps open, so output
+    that nobody read stays in the tunnel across a flash. pyserial clears the
+    local pty when it opens the port, but output that is still on its way from
+    the station can arrive after that, and a reader that does not clear the
+    port gets all of it. Such a reader could match an old image's lines, such
+    as the summary of an earlier ztest run.
+
+    Call this only right after a reset: the new image is then still
+    in its boot delay, so all that is here is old output and, at most, the new
+    image's "delaying boot" line.
+    """
+    stale = bytearray()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError as exc:
+        print(f"error: cannot open {path} to drain it: {exc}", file=sys.stderr)
+        return False
+
+    start = last_data = time.monotonic()
+    try:
+        while True:
+            now = time.monotonic()
+            if now - last_data >= DRAIN_QUIET or now - start >= DRAIN_LIMIT:
+                break
+            readable, _, _ = select.select([fd], [], [], 0.1)
+            if not readable:
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if chunk:
+                stale += chunk
+                last_data = time.monotonic()
+    finally:
+        os.close(fd)
+
+    elapsed = time.monotonic() - start
+    print(
+        f"Discarded {len(stale)} bytes of old console output in {elapsed:.1f}s",
+        flush=True,
+    )
+    for line in stale.decode("utf-8", errors="replace").splitlines():
+        print(f"  [old] {line}", flush=True)
+    if time.monotonic() - last_data < DRAIN_QUIET:
+        print(
+            f"warning: {path} still had data after {DRAIN_LIMIT}s, so the "
+            "next reader can get old output",
+            file=sys.stderr,
+        )
+    return True
+
+
+def run_notestation_client(args: list[str], timeout: float) -> bool:
+    """Run notestation-client with its output in this script's output."""
+    command = ["notestation-client", *args]
+    print(f"Running: {' '.join(command)}", flush=True)
+    try:
+        result = subprocess.run(command, timeout=timeout)
+    except FileNotFoundError:
+        print("error: notestation-client is not on PATH", file=sys.stderr)
+        return False
+    except subprocess.TimeoutExpired:
+        print(f"error: notestation-client did not finish in {timeout}s", file=sys.stderr)
+        return False
+    if result.returncode != 0:
+        print(f"error: notestation-client exited {result.returncode}", file=sys.stderr)
+        return False
+    return True
 
 
 def flash_over_gdb(gdb: str, elf: Path, hostname: str, port: int) -> bool:
@@ -303,23 +413,6 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --build-dir is required unless --reset-only", file=sys.stderr)
         return 1
 
-    elf = None
-    gdb = None
-    if not args.reset_only:
-        elf = Path(args.build_dir) / "zephyr" / "zephyr.elf"
-        if not elf.is_file():
-            print(f"error: no image to flash at {elf}", file=sys.stderr)
-            return 1
-
-        gdb = args.gdb or find_gdb()
-        if gdb is None:
-            print(
-                "error: no arm-zephyr-eabi-gdb on PATH and no Zephyr SDK found. "
-                "A plain gdb cannot flash an ARM target.",
-                file=sys.stderr,
-            )
-            return 1
-
     if not args.reservation_dir:
         print(
             "error: no reservation directory. NS_RESERVATION_DIR was empty and "
@@ -329,25 +422,64 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        hostname, gdb_port, telnet_port = read_debug_server(args.reservation_dir)
+        resv = read_reservation(args.reservation_dir)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    if not args.reset_only:
-        if not flash_over_gdb(gdb, elf, hostname, gdb_port):
-            return 1
+    if resv.gdb_port is not None:
+        if not args.reset_only:
+            elf = Path(args.build_dir) / "zephyr" / "zephyr.elf"
+            if not elf.is_file():
+                print(f"error: no image to flash at {elf}", file=sys.stderr)
+                return 1
+            gdb = args.gdb or find_gdb()
+            if gdb is None:
+                print(
+                    "error: no arm-zephyr-eabi-gdb on PATH and no Zephyr SDK "
+                    "found. A plain gdb cannot flash an ARM target.",
+                    file=sys.stderr,
+                )
+                return 1
+            if not flash_over_gdb(gdb, elf, resv.hostname, resv.gdb_port):
+                return 1
 
-    # Always reset afterwards, including in --reset-only mode: this is what
-    # gets the core running and its USB console back.
-    if not openocd_reset_run(hostname, telnet_port):
-        return 1
+        # Always reset afterwards, including in --reset-only mode: this is
+        # what gets the core running and its USB console back.
+        if not openocd_reset_run(resv.hostname, resv.telnet_port):
+            return 1
+    else:
+        print(
+            f"{resv.hostname} has no MCU debugger in this reservation, so "
+            "notestation-client flashes through the Notecard (ODFU)",
+            flush=True,
+        )
+        if not args.reset_only:
+            image = Path(args.build_dir) / "zephyr" / "zephyr.bin"
+            if not image.is_file():
+                print(f"error: no image to flash at {image}", file=sys.stderr)
+                return 1
+            if not run_notestation_client(
+                ["flash", "--notestation", resv.hostname, "--file", str(image)],
+                args.odfu_timeout,
+            ):
+                return 1
+
+        # The MCU runs the new image as soon as ODFU ends, at a time this
+        # script cannot see. Reset it here, so that its boot delay starts now
+        # and the drain below runs before the image prints anything.
+        if not run_notestation_client(
+            ["reset", "--host-mcu", "--notestation", resv.hostname], 120
+        ):
+            return 1
 
     if args.wait_for_port:
         print(f"Waiting for {args.wait_for_port} to come back", flush=True)
         if not wait_for_port(args.wait_for_port, args.wait_timeout):
             return 1
         print("Console device is back", flush=True)
+        if not drain_stale_output(args.wait_for_port):
+            return 1
 
     return 0
 
